@@ -23,8 +23,8 @@ which is exact.
 |---|---|---|
 | wrong codes for the 302 rows of `encoding.csv`, given as `double` | 13 (the test allows 5 %) | 0 |
 | codes that differ from exact arithmetic, 3 million random positions | 41 096 | 0 |
-| encode, 10⁶ positions | 32 ns each | 48 ns each |
-| decode | 77 ns each | 67 ns each |
+| encode, 10 digits | 18 ns each | 45 ns each |
+| decode, 11 digits | 76 ns each | 74 ns each |
 
 - A `double` stands for the decimal it was written as, to 13 places (10 nm).
   The original multiplies the `double` and takes the floor, which lands one
@@ -36,7 +36,8 @@ which is exact.
 
 ## Build
 
-GCC 16 and CMake 3.30:
+GCC 16 and CMake 3.30, and a libq newer than 0.15.0 (`CMakeLists.txt` names the
+commit):
 
 ```bash
 cmake -B build -S cpp -DCMAKE_CXX_COMPILER=g++-16 -DCMAKE_CXX_STANDARD=26 -DCMAKE_BUILD_TYPE=Release
