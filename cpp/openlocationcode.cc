@@ -1,12 +1,12 @@
 #include "openlocationcode.h"
 
-#include <float.h>
-
 #include <algorithm>
-#include <cmath>
+#include <array>
 #include <cstdint>
+#include <optional>
 
 #include "codearea.h"
+#include "location.h"
 
 namespace openlocationcode {
 namespace internal {
@@ -24,157 +24,128 @@ const size_t kGridColumns = 4;
 const size_t kGridRows = kEncodingBase / kGridColumns;
 const size_t kSeparatorPosition = 8;
 // Work out the encoding base exponent necessary to represent 360 degrees.
-const size_t kInitialExponent = floor(log(360) / log(kEncodingBase));
+const size_t kInitialExponent = 1;
 // Work out the enclosing resolution (in degrees) for the grid algorithm.
-const double kGridSizeDegrees =
-    1 / pow(kEncodingBase, kPairCodeLength / 2 - (kInitialExponent + 1));
-// Inverse (1/) of the precision of the final pair digits in degrees. (20^3)
-const size_t kPairPrecisionInverse = 8000;
-// Inverse (1/) of the precision of the final grid digits in degrees.
-// (Latitude and longitude are different.)
-const int64_t kGridLatPrecisionInverse =
-    kPairPrecisionInverse * pow(kGridRows, kGridCodeLength);
-const int64_t kGridLngPrecisionInverse =
-    kPairPrecisionInverse * pow(kGridColumns, kGridCodeLength);
-// Latitude bounds are -kLatitudeMaxDegrees degrees and +kLatitudeMaxDegrees
-// degrees which we transpose to 0 and 180 degrees.
-const int64_t kLatitudeMaxDegrees = 90;
-// Longitude bounds are -kLongitudeMaxDegrees degrees and +kLongitudeMaxDegrees
-// degrees which we transpose to 0 and 360.
-const int64_t kLongitudeMaxDegrees = 180;
+const double kGridSizeDegrees = 1 / 8000.0;
 // Lookup table of the alphabet positions of characters 'C' through 'X',
 // inclusive. A value of -1 means the character isn't part of the alphabet.
 const int kPositionLUT['X' - 'C' + 1] = {8,  -1, -1, 9,  10, 11, -1, 12,
                                          -1, -1, 13, -1, -1, 14, 15, 16,
                                          -1, -1, -1, 17, 18, 19};
 
-int64_t latitudeToInteger(double latitude) {
-  int64_t lat = floor(latitude * kGridLatPrecisionInverse);
-  lat += kLatitudeMaxDegrees * kGridLatPrecisionInverse;
-  if (lat < 0) {
-    lat = 0;
-  } else if (lat >= 2 * kLatitudeMaxDegrees * kGridLatPrecisionInverse) {
-    lat = 2 * kLatitudeMaxDegrees * kGridLatPrecisionInverse - 1;
+namespace {
+
+using q::operator""_q;
+using q::si::degree;
+
+// A double stands for the decimal it was written as: 13 decimals, 10 nm, which
+// every double up to 180 holds.
+using FineLatitude = q::id<"[-90..90] 1e-13 [deg] clamp|round_half_away">;
+using FineLongitude = q::id<"[-180..180) 1e-13 [deg] wrap|round_half_away">;
+
+// (A NaN counts as 0.)
+FineLatitude fine_latitude(double degrees) {
+  return FineLatitude::try_make(degrees, degree).value_or(FineLatitude{});
+}
+FineLongitude fine_longitude(double degrees) {
+  return FineLongitude::try_make(degrees, degree).value_or(FineLongitude{});
+}
+Location to_location(const LatLng &location) {
+  return {Latitude{fine_latitude(location.latitude)},
+          Longitude{fine_longitude(location.longitude)}};
+}
+
+// The number of cells from the south pole, and from the antimeridian.
+using LatitudeStep = q::step_t<Latitude>;
+using LongitudeStep = q::step_t<Longitude>;
+
+using Digit = q::id<"[0..19]">;
+
+// The height and width of the cell that 2, 4, 6, 8 and 10 digits leave.
+using PairSize = q::id<"[0..20] 1/8000 [deg]">;
+constexpr std::array<PairSize, 5> kPairSizes{
+    20_q * degree, 1_q * degree, 0.05_q * degree, 0.0025_q * degree,
+    0.000125_q * degree};
+// And 11 to 15 digits.
+constexpr std::array<CellHeight, 5> kRowHeights{
+    "1/40000"_q * degree, "1/200000"_q * degree, "1/1000000"_q * degree,
+    "1/5000000"_q * degree, "1/25000000"_q * degree};
+constexpr std::array<CellWidth, 5> kColumnWidths{
+    "1/32000"_q * degree, "1/128000"_q * degree, "1/512000"_q * degree,
+    "1/2048000"_q * degree, "1/8192000"_q * degree};
+
+std::string encode_steps(LatitudeStep lat, LongitudeStep lng,
+                         size_t code_length) {
+  // Reserve characters for the code digits and the separator.
+  std::string code = "1234567890abcdef";
+  // Add the separator character.
+  code[kSeparatorPosition] = kSeparator;
+
+  // Compute the grid part of the code: five digits, the last one first.
+  if (code_length > kPairCodeLength) {
+    for (size_t i = kGridCodeLength; i >= 1; i--) {
+      const auto [south, row] = divmod(lat, 5_q);
+      const auto [west, column] = divmod(lng, 4_q);
+      code[kSeparatorPosition + 2 + i] = kAlphabet[row * 4_q + column];
+      lat = south;
+      lng = west;
+    }
+  } else {
+    lat = div(lat, 3125_q, q::round_floor);  // 5 rows, five times
+    lng = div(lng, 1024_q, q::round_floor);  // 4 columns
   }
-  return lat;
+  // Then the pairs, the last one after the separator.
+  for (size_t position : {9, 6, 4, 2, 0}) {
+    const auto [south, lat_digit] = divmod(lat, 20_q);
+    const auto [west, lng_digit] = divmod(lng, 20_q);
+    code[position] = kAlphabet[lat_digit];
+    code[position + 1] = kAlphabet[lng_digit];
+    lat = south;
+    lng = west;
+  }
+  // Replace digits with padding if necessary.
+  if (code_length < kSeparatorPosition) {
+    for (size_t i = code_length; i < kSeparatorPosition; i++) {
+      code[i] = kPaddingCharacter;
+    }
+    code_length = kSeparatorPosition;
+  }
+  // Return the code up to and including the separator.
+  return code.substr(0, code_length + 1);
+}
+
+}  // namespace
+
+int64_t latitudeToInteger(double latitude) {
+  return Latitude{fine_latitude(latitude)}.step().to<int64_t>();
 }
 
 int64_t longitudeToInteger(double longitude) {
-  int64_t lng = floor(longitude * kGridLngPrecisionInverse);
-  lng += kLongitudeMaxDegrees * kGridLngPrecisionInverse;
-  if (lng <= 0) {
-    lng = lng % (2 * kLongitudeMaxDegrees * kGridLngPrecisionInverse) +
-          2 * kLongitudeMaxDegrees * kGridLngPrecisionInverse;
-  } else if (lng >= 2 * kLongitudeMaxDegrees * kGridLngPrecisionInverse) {
-    lng = lng % (2 * kLongitudeMaxDegrees * kGridLngPrecisionInverse);
-  }
-  return lng;
+  return Longitude{fine_longitude(longitude)}.step().to<int64_t>();
 }
 
 std::string encodeIntegers(int64_t lat_val, int64_t lng_val,
                            size_t code_length) {
-  // Reserve characters for the code digits and the separator.
-  std::string code = "1234567890abcdef";
-  // Add the separator character.
-  code[internal::kSeparatorPosition] = internal::kSeparator;
-
-  // Compute the grid part of the code if necessary.
-  if (code_length > internal::kPairCodeLength) {
-    for (size_t i = internal::kGridCodeLength; i >= 1; i--) {
-      int lat_digit = lat_val % internal::kGridRows;
-      int lng_digit = lng_val % internal::kGridColumns;
-      code[internal::kSeparatorPosition + 2 + i] =
-          internal::kAlphabet[lat_digit * internal::kGridColumns + lng_digit];
-      lat_val /= internal::kGridRows;
-      lng_val /= internal::kGridColumns;
-    }
-  } else {
-    lat_val /= pow(internal::kGridRows, internal::kGridCodeLength);
-    lng_val /= pow(internal::kGridColumns, internal::kGridCodeLength);
-  }
-
-  // Add the pair after the separator.
-  code[internal::kSeparatorPosition + 1] =
-      internal::kAlphabet[lat_val % internal::kEncodingBase];
-  code[internal::kSeparatorPosition + 2] =
-      internal::kAlphabet[lng_val % internal::kEncodingBase];
-  lat_val /= internal::kEncodingBase;
-  lng_val /= internal::kEncodingBase;
-
-  // Compute the pair section before the separator in reverse order.
-  // Even indices contain latitude and odd contain longitude.
-  for (int i = (internal::kPairCodeLength / 2 + 1); i >= 0; i -= 2) {
-    code[i] = internal::kAlphabet[lat_val % internal::kEncodingBase];
-    code[i + 1] = internal::kAlphabet[lng_val % internal::kEncodingBase];
-    lat_val /= internal::kEncodingBase;
-    lng_val /= internal::kEncodingBase;
-  }
-  // Replace digits with padding if necessary.
-  if (code_length < internal::kSeparatorPosition) {
-    for (size_t i = code_length; i < internal::kSeparatorPosition; i++) {
-      code[i] = internal::kPaddingCharacter;
-    }
-    code_length = internal::kSeparatorPosition;
-  }
-  // Return the code up to and including the separator.
-  return code.substr(0, code_length + 1);
+  return encode_steps(LatitudeStep{lat_val, q::clamp},
+                      LongitudeStep{lng_val, q::wrap}, code_length);
 }
 }  // namespace internal
 
 namespace {
 
-// Raises a number to an exponent, handling negative exponents.
-double pow_neg(double base, double exponent) {
-  if (exponent == 0) {
-    return 1;
-  } else if (exponent > 0) {
-    return pow(base, exponent);
-  }
-  return 1 / pow(base, -exponent);
-}
+using internal::kPairSizes;
+using q::operator""_q;
+using q::si::degree;
 
-// Compute the latitude precision value for a given code length. Lengths <= 10
-// have the same precision for latitude and longitude, but lengths > 10 have
-// different precisions due to the grid method having fewer columns than rows.
-double compute_precision_for_length(int code_length) {
-  if (code_length <= 10) {
-    return pow_neg(internal::kEncodingBase, floor((code_length / -2) + 2));
-  }
-  return pow_neg(internal::kEncodingBase, -3) / pow(5, code_length - 10);
-}
-
-// Returns the position of a char in the encoding alphabet, or -1 if invalid.
-int get_alphabet_position(char c) {
+// Returns the position of a char in the encoding alphabet, if it is in it.
+std::optional<internal::Digit> get_alphabet_position(char c) {
   // We use a lookup table for performance reasons (e.g. over std::find).
-  if (c >= 'C' && c <= 'X') return internal::kPositionLUT[c - 'C'];
-  if (c >= 'c' && c <= 'x') return internal::kPositionLUT[c - 'c'];
-  if (c >= '2' && c <= '9') return c - '2';
-  return -1;
-}
-
-// Normalize a longitude into the range -180 to 180, not including 180.
-double normalize_longitude(double longitude_degrees) {
-  while (longitude_degrees < -internal::kLongitudeMaxDegrees) {
-    longitude_degrees = longitude_degrees + 360;
-  }
-  while (longitude_degrees >= internal::kLongitudeMaxDegrees) {
-    longitude_degrees = longitude_degrees - 360;
-  }
-  return longitude_degrees;
-}
-
-// Adjusts 90 degree latitude to be lower so that a legal OLC code can be
-// generated.
-double adjust_latitude(double latitude_degrees, size_t code_length) {
-  latitude_degrees = std::min(90.0, std::max(-90.0, latitude_degrees));
-
-  if (latitude_degrees < internal::kLatitudeMaxDegrees) {
-    return latitude_degrees;
-  }
-  // Subtract half the code precision to get the latitude into the code
-  // area.
-  double precision = compute_precision_for_length(code_length);
-  return latitude_degrees - precision / 2;
+  int position = -1;
+  if (c >= 'C' && c <= 'X') position = internal::kPositionLUT[c - 'C'];
+  if (c >= 'c' && c <= 'x') position = internal::kPositionLUT[c - 'c'];
+  if (c >= '2' && c <= '9') position = c - '2';
+  if (const auto digit = internal::Digit::try_make(position)) return *digit;
+  return std::nullopt;
 }
 
 // Remove the separator and padding characters from the code.
@@ -192,7 +163,7 @@ std::string clean_code_chars(const std::string &code) {
 
 }  // anonymous namespace
 
-std::string Encode(const LatLng &location, size_t code_length) {
+std::string Encode(const Location &location, size_t code_length) {
   // Limit the maximum number of digits in the code.
   code_length = std::min(code_length, internal::kMaximumDigitCount);
   // Ensure the length is valid.
@@ -200,77 +171,60 @@ std::string Encode(const LatLng &location, size_t code_length) {
   if (code_length < internal::kPairCodeLength && code_length % 2 == 1) {
     code_length = code_length + 1;
   }
-  // Convert latitude and longitude into integer values.
-  int64_t lat_val = internal::latitudeToInteger(location.latitude);
-  int64_t lng_val = internal::longitudeToInteger(location.longitude);
-  return internal::encodeIntegers(lat_val, lng_val, code_length);
+  return internal::encode_steps(location.latitude.step(),
+                                location.longitude.step(), code_length);
+}
+
+std::string Encode(const LatLng &location, size_t code_length) {
+  return Encode(internal::to_location(location), code_length);
 }
 
 std::string Encode(const LatLng &location) {
   return Encode(location, internal::kPairCodeLength);
 }
 
-CodeArea Decode(const std::string &code) {
+Cell DecodeCell(const std::string &code) {
   std::string clean_code = clean_code_chars(code);
   // Constrain to the maximum length.
   if (clean_code.size() > internal::kMaximumDigitCount) {
     clean_code = clean_code.substr(0, internal::kMaximumDigitCount);
   }
-  // Initialise the values for each section. We work them out as integers and
-  // convert them to floats at the end.
-  int normal_lat =
-      -internal::kLatitudeMaxDegrees * internal::kPairPrecisionInverse;
-  int normal_lng =
-      -internal::kLongitudeMaxDegrees * internal::kPairPrecisionInverse;
-  int extra_lat = 0;
-  int extra_lng = 0;
-  // How many digits do we have to process?
-  size_t digits = std::min(internal::kPairCodeLength, clean_code.size());
-  // Define the place value for the most significant pair.
-  int pv = pow(internal::kEncodingBase, internal::kPairCodeLength / 2 - 1);
-  for (size_t i = 0; i < digits - 1; i += 2) {
-    normal_lat += get_alphabet_position(clean_code[i]) * pv;
-    normal_lng += get_alphabet_position(clean_code[i + 1]) * pv;
-    if (i < digits - 2) {
-      pv /= internal::kEncodingBase;
-    }
+  const size_t digits = clean_code.size();
+  // (A character outside the alphabet counts as 0, and an invalid code past
+  // the north pole ends there.)
+  const auto digit = [&](size_t i) {
+    return get_alphabet_position(clean_code[i]).value_or(0_q);
+  };
+  Cell cell{{-90_q * degree, -180_q * degree}, 20_q * degree, 20_q * degree,
+            digits};
+  Latitude &lat = cell.corner.latitude;
+  Longitude &lng = cell.corner.longitude;
+  for (size_t i = 0; i + 1 < std::min(digits, internal::kPairCodeLength);
+       i += 2) {
+    const auto size = kPairSizes[i / 2];
+    lat += digit(i) * size;
+    lng += digit(i + 1) * size;
+    cell.height = size;
+    cell.width = size;
   }
-  // Convert the place value to a float in degrees.
-  double lat_precision = (double)pv / internal::kPairPrecisionInverse;
-  double lng_precision = (double)pv / internal::kPairPrecisionInverse;
-  // Process any extra precision digits.
-  if (clean_code.size() > internal::kPairCodeLength) {
-    // Initialise the place values for the grid.
-    int row_pv = pow(internal::kGridRows, internal::kGridCodeLength - 1);
-    int col_pv = pow(internal::kGridColumns, internal::kGridCodeLength - 1);
-    // How many digits do we have to process?
-    digits = std::min(internal::kMaximumDigitCount, clean_code.size());
-    for (size_t i = internal::kPairCodeLength; i < digits; i++) {
-      int dval = get_alphabet_position(clean_code[i]);
-      int row = dval / internal::kGridColumns;
-      int col = dval % internal::kGridColumns;
-      extra_lat += row * row_pv;
-      extra_lng += col * col_pv;
-      if (i < digits - 1) {
-        row_pv /= internal::kGridRows;
-        col_pv /= internal::kGridColumns;
-      }
-    }
-    // Adjust the precisions from the integer values to degrees.
-    lat_precision = (double)row_pv / internal::kGridLatPrecisionInverse;
-    lng_precision = (double)col_pv / internal::kGridLngPrecisionInverse;
+  for (size_t i = internal::kPairCodeLength; i < digits; i++) {
+    const auto [row, column] = divmod(digit(i), 4_q);
+    cell.height = internal::kRowHeights[i - internal::kPairCodeLength];
+    cell.width = internal::kColumnWidths[i - internal::kPairCodeLength];
+    lat += row * cell.height;
+    lng += column * cell.width;
   }
-  // Merge the values from the normal and extra precision parts of the code.
-  // Everything is ints so they all need to be cast to floats.
-  double lat = (double)normal_lat / internal::kPairPrecisionInverse +
-               (double)extra_lat / internal::kGridLatPrecisionInverse;
-  double lng = (double)normal_lng / internal::kPairPrecisionInverse +
-               (double)extra_lng / internal::kGridLngPrecisionInverse;
-  // Round everything off to 14 places.
-  return CodeArea(round(lat * 1e14) / 1e14, round(lng * 1e14) / 1e14,
-                  round((lat + lat_precision) * 1e14) / 1e14,
-                  round((lng + lng_precision) * 1e14) / 1e14,
-                  clean_code.size());
+  return cell;
+}
+
+CodeArea Decode(const std::string &code) {
+  const Cell cell = DecodeCell(code);
+  const auto degrees = [](auto angle) {
+    return angle.numerical_value_in(degree).template to<double>();
+  };
+  const auto &[lat, lng] = cell.corner;
+  return CodeArea(degrees(lat), degrees(lng), degrees(lat + cell.height),
+                  degrees(lng + cell.width), cell.code_length);
 }
 
 std::string Shorten(const std::string &code, const LatLng &reference_location) {
@@ -280,30 +234,22 @@ std::string Shorten(const std::string &code, const LatLng &reference_location) {
   if (code.find(internal::kPaddingCharacter) != std::string::npos) {
     return code;
   }
-  CodeArea code_area = Decode(code);
-  LatLng center = code_area.GetCenter();
-  // Ensure that latitude and longitude are valid.
-  double latitude =
-      adjust_latitude(reference_location.latitude, CodeLength(code));
-  double longitude = normalize_longitude(reference_location.longitude);
+  const Cell cell = DecodeCell(code);
   // How close are the latitude and longitude to the code center.
-  double range = std::max(fabs(center.latitude - latitude),
-                          fabs(center.longitude - longitude));
-  std::string code_copy(code);
-  const double safety_factor = 0.3;
-  const int removal_lengths[3] = {8, 6, 4};
-  for (int removal_length : removal_lengths) {
+  const auto range =
+      max(q::math::abs(cell.corner.latitude + cell.height / 2_q -
+              internal::fine_latitude(reference_location.latitude)),
+          q::math::abs(cell.corner.longitude + cell.width / 2_q -
+              internal::fine_longitude(reference_location.longitude)));
+  for (size_t removal_length : {8, 6, 4}) {
     // Check if we're close enough to shorten. The range must be less than 1/2
     // the resolution to shorten at all, and we want to allow some safety, so
     // use 0.3 instead of 0.5 as a multiplier.
-    double area_edge =
-        compute_precision_for_length(removal_length) * safety_factor;
-    if (range < area_edge) {
-      code_copy = code_copy.substr(removal_length);
-      break;
+    if (range < kPairSizes[removal_length / 2 - 1] * 0.3_q) {
+      return code.substr(removal_length);
     }
   }
-  return code_copy;
+  return code;
 }
 
 std::string RecoverNearest(const std::string &short_code,
@@ -313,48 +259,42 @@ std::string RecoverNearest(const std::string &short_code,
     std::transform(code.begin(), code.end(), code.begin(), ::toupper);
     return code;
   }
-  // Ensure that latitude and longitude are valid.
-  double latitude =
-      adjust_latitude(reference_location.latitude, CodeLength(short_code));
-  double longitude = normalize_longitude(reference_location.longitude);
+  const auto latitude = internal::fine_latitude(reference_location.latitude);
+  const auto longitude = internal::fine_longitude(reference_location.longitude);
   // Compute the number of digits we need to recover.
-  size_t padding_length =
+  const size_t padding_length =
       internal::kSeparatorPosition - short_code.find(internal::kSeparator);
-  // The resolution (height and width) of the padded area in degrees.
-  double resolution =
-      pow_neg(internal::kEncodingBase, 2.0 - (padding_length / 2.0));
-  // Distance from the center to an edge (in degrees).
-  double half_res = resolution / 2.0;
+  // The resolution (height and width) of the padded area.
+  const auto resolution = kPairSizes[padding_length / 2 - 1];
+  const auto half_res = resolution / 2_q;
   // Use the reference location to pad the supplied short code and decode it.
-  LatLng latlng = {latitude, longitude};
-  std::string padding_code = Encode(latlng);
-  CodeArea code_rect =
-      Decode(std::string(padding_code.substr(0, padding_length)) +
-             std::string(short_code));
+  const std::string padding_code = Encode(reference_location);
+  const Cell cell =
+      DecodeCell(padding_code.substr(0, padding_length) + short_code);
   // How many degrees latitude is the code from the reference? If it is more
   // than half the resolution, we need to move it north or south but keep it
   // within -90 to 90 degrees.
-  double center_lat = code_rect.GetCenter().latitude;
-  double center_lng = code_rect.GetCenter().longitude;
+  const auto center_lat = cell.corner.latitude + cell.height / 2_q;
+  const auto center_lng = cell.corner.longitude + cell.width / 2_q;
+  Location nearest{Latitude{center_lat}, Longitude{center_lng}};
   if (latitude + half_res < center_lat &&
-      center_lat - resolution > -internal::kLatitudeMaxDegrees) {
+      center_lat - resolution > -90_q * degree) {
     // If the proposed code is more than half a cell north of the reference
     // location, it's too far, and the best match will be one cell south.
-    center_lat -= resolution;
+    nearest.latitude = center_lat - resolution;
   } else if (latitude - half_res > center_lat &&
-             center_lat + resolution < internal::kLatitudeMaxDegrees) {
+             center_lat + resolution < 90_q * degree) {
     // If the proposed code is more than half a cell south of the reference
     // location, it's too far, and the best match will be one cell north.
-    center_lat += resolution;
+    nearest.latitude = center_lat + resolution;
   }
   // How many degrees longitude is the code from the reference?
   if (longitude + half_res < center_lng) {
-    center_lng -= resolution;
+    nearest.longitude = center_lng - resolution;
   } else if (longitude - half_res > center_lng) {
-    center_lng += resolution;
+    nearest.longitude = center_lng + resolution;
   }
-  LatLng center_latlng = {center_lat, center_lng};
-  return Encode(center_latlng, CodeLength(short_code) + padding_length);
+  return Encode(nearest, CodeLength(short_code) + padding_length);
 }
 
 bool IsValid(const std::string &code) {
@@ -415,7 +355,7 @@ bool IsValid(const std::string &code) {
   // Are there any invalid characters?
   for (char c : code) {
     if (c != internal::kSeparator && c != internal::kPaddingCharacter &&
-        get_alphabet_position(c) < 0) {
+        !get_alphabet_position(c)) {
       return false;
     }
   }
@@ -442,21 +382,15 @@ bool IsFull(const std::string &code) {
   if (IsShort(code)) {
     return false;
   }
-  // Work out what the first latitude character indicates for latitude.
-  size_t firstLatValue = get_alphabet_position(code.at(0));
-  firstLatValue *= internal::kEncodingBase;
-  if (firstLatValue >= internal::kLatitudeMaxDegrees * 2) {
-    // The code would decode to a latitude of >= 90 degrees.
+  // The code must not decode to a latitude of 90 degrees or more.
+  const auto first_latitude = get_alphabet_position(code.at(0));
+  if (first_latitude && *first_latitude * 20_q >= 180) {
     return false;
   }
-  if (code.size() > 1) {
-    // Work out what the first longitude character indicates for longitude.
-    size_t firstLngValue = get_alphabet_position(code.at(1));
-    firstLngValue *= internal::kEncodingBase;
-    if (firstLngValue >= internal::kLongitudeMaxDegrees * 2) {
-      // The code would decode to a longitude of >= 180 degrees.
-      return false;
-    }
+  // Nor to a longitude of 180 degrees or more.
+  const auto first_longitude = get_alphabet_position(code.at(1));
+  if (first_longitude && *first_longitude * 20_q >= 360) {
+    return false;
   }
   return true;
 }
