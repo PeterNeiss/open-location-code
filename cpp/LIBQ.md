@@ -23,12 +23,16 @@ which is exact.
 |---|---|---|
 | wrong codes for the 302 rows of `encoding.csv`, given as `double` | 13 (the test allows 5 %) | 0 |
 | codes that differ from exact arithmetic, 3 million random positions | 41 096 | 0 |
-| encode, 10 digits | 18 ns each | 45 ns each |
-| decode, 11 digits | 76 ns each | 74 ns each |
+| encode, 10 digits | 20 ns each | 22 ns each |
+| decode, 11 digits | 69 ns each | 66 ns each |
+| shorten | 195 ns each | 150 ns each |
+| recover the nearest | 186 ns each | 141 ns each |
 
 - A `double` stands for the decimal it was written as, to 13 places (10 nm).
   The original multiplies the `double` and takes the floor, which lands one
   cell off where the product falls just below a whole number: 41.3, −19.1.
+- Encoding is slower by that fix alone: the original with the same rounding takes as
+  long.
 - `RecoverNearest` with a reference past a pole returns the nearest code. The
   original moves the reference by half a cell of the short code's own length,
   so it can return a cell farther south.

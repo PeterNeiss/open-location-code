@@ -6,7 +6,7 @@ include(FetchContent)
 FetchContent_Declare(
     libq
     GIT_REPOSITORY https://github.com/PeterNeiss/libq.git
-    GIT_TAG 1513688cd4bc4d7bb6728429c0be9448b6e73d08 # after 0.15.0
+    GIT_TAG 3b77b12172943417bb89836c8271c8efdb0adda2 # after 0.15.0
 )
 FetchContent_Declare(
     googletest
