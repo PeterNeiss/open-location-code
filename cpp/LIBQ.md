@@ -40,8 +40,7 @@ which is exact.
 
 ## Build
 
-GCC 16 and CMake 3.30, and a libq newer than 0.15.0 (`CMakeLists.txt` names the
-commit):
+GCC 16, CMake 3.30 and libq 0.16.0, which `CMakeLists.txt` fetches:
 
 ```bash
 cmake -B build -S cpp -DCMAKE_CXX_COMPILER=g++-16 -DCMAKE_CXX_STANDARD=26 -DCMAKE_BUILD_TYPE=Release
