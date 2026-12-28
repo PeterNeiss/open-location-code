@@ -24,9 +24,9 @@ which is exact.
 | wrong codes for the 302 rows of `encoding.csv`, given as `double` | 13 (the test allows 5 %) | 0 |
 | codes that differ from exact arithmetic, 3 million random positions | 41 096 | 0 |
 | encode, 10 digits | 20 ns each | 22 ns each |
-| decode, 11 digits | 69 ns each | 66 ns each |
-| shorten | 195 ns each | 150 ns each |
-| recover the nearest | 186 ns each | 141 ns each |
+| decode, 11 digits | 69 ns each | 67 ns each |
+| shorten | 195 ns each | 152 ns each |
+| recover the nearest | 187 ns each | 142 ns each |
 
 - A `double` stands for the decimal it was written as, to 13 places (10 nm).
   The original multiplies the `double` and takes the floor, which lands one
@@ -40,7 +40,7 @@ which is exact.
 
 ## Build
 
-GCC 16, CMake 3.30 and libq 0.16.0, which `CMakeLists.txt` fetches:
+GCC 16, CMake 3.30 and libq 0.18.0, which `CMakeLists.txt` fetches:
 
 ```bash
 cmake -B build -S cpp -DCMAKE_CXX_COMPILER=g++-16 -DCMAKE_CXX_STANDARD=26 -DCMAKE_BUILD_TYPE=Release
